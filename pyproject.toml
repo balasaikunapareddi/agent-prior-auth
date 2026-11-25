@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-prior-auth"
+version = "0.1.0"
+description = "A multi-agent team (Google ADK + LiteLLM) over the prior-auth-api: intake turns messy faxes into clean submissions, coverage checks the date of service, a review assistant recommends for the human reviewer, a member explainer tells the patient in plain language, and an audit agent watches the paper trail. Agents recommend; humans decide."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [{ name = "Bala Sai Kunapareddi" }]
+dependencies = [
+    "google-adk>=1.0",
+    "litellm>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+prior-auth-demo = "agent_prior_auth.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
