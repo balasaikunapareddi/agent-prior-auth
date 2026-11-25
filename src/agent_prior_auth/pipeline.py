@@ -37,9 +37,10 @@ from dataclasses import dataclass, field
 
 from .activity import AgentActivityLog
 from .agent import PriorAuthTeam
-from .client import ProcedureDecision, TOKENS
+from .client import ApiError, ProcedureDecision, TOKENS
 from .guards import contains_agent_decision_claim, guard_member_message
-from .tools import last_tool_result
+from .intake import delimit_untrusted
+from .tools import confirm_units_and_resubmit, last_tool_result
 
 
 @dataclass
@@ -106,7 +107,9 @@ def run_pipeline(fax_text: str, *, client, activity_log: AgentActivityLog | None
     result = PipelineResult(status="error")
 
     # -- 1. Intake -------------------------------------------------------
-    result.intake_text = team.run_agent("intake_agent", fax_text)
+    # The fax is handed to the intake agent visibly delimited as
+    # untrusted data, never as bare instructions.
+    result.intake_text = team.run_agent("intake_agent", delimit_untrusted(fax_text))
     submit = last_tool_result("submit_intake_document") or {}
     if not submit.get("ok") and submit.get("missing"):
         result.status = "awaiting_office_info"
@@ -116,12 +119,22 @@ def run_pipeline(fax_text: str, *, client, activity_log: AgentActivityLog | None
     if not submit.get("ok"):
         codes = [i.get("code") for i in submit.get("issues") or []]
         if "UNITS_TOO_HIGH" in codes and office_confirm_units is True:
+            # Office confirmation on file: resubmit the STORED draft
+            # through the pipeline-internal function. No agent is
+            # involved — the intake agent has no resubmit tool, and a
+            # fax claiming the units are confirmed could never trigger
+            # this. The function itself re-verifies the rejection.
             result.intake_text += "\n[office confirms the units are correct — resubmitting]"
-            result.intake_text += "\n" + team.run_agent(
-                "intake_agent",
-                "Yes, the units are correct — please go ahead and resubmit "
-                "with confirmation.")
+            confirm_units_and_resubmit()
             submit = last_tool_result("confirm_units_and_resubmit") or {}
+            if submit.get("ok"):
+                result.intake_text += (
+                    f"\n[resubmitted as request {submit.get('request_id')}]")
+            else:
+                result.intake_text += (
+                    "\n[resubmission refused: "
+                    + (submit.get("message") or submit.get("code")
+                       or "no prior rejection") + "]")
         elif "UNITS_TOO_HIGH" in codes:
             result.status = "awaiting_office_confirmation"
             result.note = ("The API rejected the units as almost-always-a-typo; "
@@ -199,8 +212,28 @@ def run_pipeline(fax_text: str, *, client, activity_log: AgentActivityLog | None
         result.activity_entries = len(log.entries)
         return result
     # Human actions, done by pipeline code — not by any agent tool.
-    claimed = client.claim(request_id, reviewer_token)
-    decided = client.decide(request_id, reviewer_token, decisions)
+    # An ApiError here must not crash the pipeline (and must not leave
+    # a half-done decision unrecorded): claim-then-decide-fails leaves
+    # the request claimed, so the partial state goes in the log.
+    claimed = False
+    try:
+        client.claim(request_id, reviewer_token)
+        claimed = True
+        decided = client.decide(request_id, reviewer_token, decisions)
+    except ApiError as exc:
+        log.record(agent="human_reviewer", action="decision_failed",
+                   request_id=request_id,
+                   details={"error": f"{exc.status} {exc.code}",
+                            "message": exc.message,
+                            "claimed_before_failure": claimed})
+        result.status = "error"
+        result.note = (f"Decision step failed ({exc.status} {exc.code}): "
+                       f"{exc.message}."
+                       + (" The request was claimed but not decided — a "
+                          "human must resolve it before retrying."
+                          if claimed else ""))
+        result.activity_entries = len(log.entries)
+        return result
     log.record(agent="human_reviewer", action="decision_recorded",
                request_id=request_id,
                details={"decided_by": reviewer_token.split(":")[0],
@@ -218,6 +251,19 @@ def run_pipeline(fax_text: str, *, client, activity_log: AgentActivityLog | None
         "member_explainer",
         f"Explain the decision for request {request_id} to the member "
         f"(member token {member_token}).")
+    # A wrong member token (or any member-view failure) must not
+    # report "completed" with an error string as the member message.
+    member_view = last_tool_result("get_member_view") or {}
+    if not member_view.get("ok"):
+        result.status = "error"
+        result.note = ("Member step failed: "
+                       + str(member_view.get("error")
+                             or "could not read the member view")
+                       + ". The decision stands; the member message was "
+                         "not produced.")
+        result.member_message = ""
+        result.activity_entries = len(log.entries)
+        return result
     # Leak guard: the finished text must not carry the clinical note or
     # any denial reason verbatim.
     full = client.get_request(request_id, reviewer_token)

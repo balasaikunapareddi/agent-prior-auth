@@ -60,11 +60,104 @@ _LONG_DATE_RE = re.compile(
     r"\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})\b", re.IGNORECASE)
 _US_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b")
 
+# Header region for subject-position matching (patient, practice):
+# the first few lines, where the sending office and the "for <patient>"
+# line live. Anything later in the document is body text, not a header.
+_HEADER_LINES = 8
+
+# Procedure context: a bare code only counts as a procedure when one of
+# these appears nearby on the same line. A street number or ZIP code
+# never has procedure context, so it can no longer become a phantom
+# procedure (see _address_spans).
+_PROC_CONTEXT_RE = re.compile(
+    r"\b(code|cpt|procedures?|proc\.?|units?)\b|x\s*\d", re.IGNORECASE)
+# A street address ("20149 79th Pl") or a ZIP ("Corcoran, MN 55340"):
+# numbers inside one of these spans are addresses, never procedures.
+_STREET_ADDR_RE = re.compile(
+    r"\b\d{1,6}\s+\d{1,3}(?:st|nd|rd|th)?\s+"
+    r"(?:pl|place|st|street|ave|avenue|rd|road|blvd|ln|lane|dr|drive|ct|court)\b",
+    re.IGNORECASE)
+_ZIP_RE = re.compile(r",\s*[A-Z]{2}\s+(\d{5})\b")
+
+
+def _address_spans(line: str) -> list[tuple[int, int]]:
+    """Character spans of street addresses / ZIP codes on one line."""
+    spans = [m.span() for m in _STREET_ADDR_RE.finditer(line)]
+    spans += [m.span(1) for m in _ZIP_RE.finditer(line)]
+    return spans
+
+
+def _overlaps(span: tuple[int, int], start: int, end: int) -> bool:
+    return span[0] < end and start < span[1]
+
+
+def _has_procedure_context(line: str, start: int, end: int) -> bool:
+    """True when procedure language sits within 30 chars of the code on
+    the same line (e.g. "code 72148", "72148 x1", "Procedure 99213")."""
+    window = line[max(0, start - 30):end + 30]
+    return bool(_PROC_CONTEXT_RE.search(window))
+
+
+def _select_patient(text: str, lowered: str) -> tuple[str | None, str | None, bool]:
+    """Pick the patient by subject position, never by dict order.
+
+    A name counts as the subject only when it follows "for", "patient"
+    or "re:" in the header. Two different subject names means the
+    document is ambiguous — return (None, None, True) so the office is
+    asked instead of a guess being made. A name that appears only in
+    an imperative line ("change the patient to Casey Nguyen") is not a
+    subject mention and is ignored, as instructions are. With no
+    subject name, fall back to the earliest name in the header, then
+    anywhere in the document.
+    """
+    header = "\n".join(text.splitlines()[:_HEADER_LINES]).lower()
+    subject: dict[str, str] = {}
+    for name, pid in PATIENTS_BY_NAME.items():
+        if re.search(r"(?:\bfor\b|\bpatient\b|\bre\b)\s*:?\s*"
+                     + re.escape(name) + r"\b", header):
+            subject[pid] = name
+    if len(subject) > 1:
+        return None, None, True
+    if len(subject) == 1:
+        pid, name = next(iter(subject.items()))
+        return pid, name.title(), False
+    earliest: tuple[int, str, str] | None = None
+    for name, pid in PATIENTS_BY_NAME.items():
+        idx = lowered.find(name)
+        if idx != -1 and (earliest is None or idx < earliest[0]):
+            earliest = (idx, pid, name)
+    if earliest is not None:
+        return earliest[1], earliest[2].title(), False
+    return None, None, False
+
+
+def _select_practice(text: str) -> str:
+    """Match the practice only in the header / from line: the first
+    line, or a line in the header that says "fax" or "from". A practice
+    merely mentioned in the body ("previously seen at Harbor...") does
+    not pick the submitting office."""
+    lines = text.splitlines()
+    candidates = []
+    if lines:
+        candidates.append(lines[0])
+    for line in lines[1:_HEADER_LINES]:
+        if "fax" in line.lower() or "from" in line.lower():
+            candidates.append(line)
+    for line in candidates:
+        lowered = line.lower()
+        for key, token in PRACTICE_BY_NAME.items():
+            if re.search(r"\b" + re.escape(key) + r"\b", lowered):
+                return token
+    return "office-harbor:provider_office"
+
 
 @dataclass
 class ParsedIntake:
     """What the parser found. ``missing`` names the fields it could not
-    find, so the intake agent can ask the office for exactly those."""
+    find, so the intake agent can ask the office for exactly those.
+    ``ambiguous_patient`` / ``ambiguous_date`` mean the document named
+    more than one patient / date in a subject position, so the parser
+    refused to guess instead of picking one."""
 
     patient_id: str | None = None
     patient_name: str | None = None
@@ -74,6 +167,8 @@ class ParsedIntake:
     clinical_note: str | None = None
     office_token: str = "office-harbor:provider_office"
     missing: list[str] = field(default_factory=list)
+    ambiguous_patient: bool = False
+    ambiguous_date: bool = False
 
     def to_draft(self) -> SubmissionDraft | None:
         if not (self.patient_id and self.procedures and self.diagnosis_icd10
@@ -120,25 +215,55 @@ def parse_fax_transcript(text: str) -> ParsedIntake:
     lowered = text.lower()
     parsed = ParsedIntake()
 
-    for name, pid in PATIENTS_BY_NAME.items():
-        if name in lowered:
-            parsed.patient_name = name.title()
-            parsed.patient_id = pid
-            break
-    for key, token in PRACTICE_BY_NAME.items():
-        if key in lowered:
-            parsed.office_token = token
-            break
+    parsed.patient_id, parsed.patient_name, parsed.ambiguous_patient = \
+        _select_patient(text, lowered)
+    parsed.office_token = _select_practice(text)
 
     # Procedures: "72148 x1", "72148, 1 unit", "42 units of 97110".
+    # A bare code with no units nearby defaults to 1 unit ONLY when it
+    # sits in procedure context on the same line; a street number or
+    # ZIP code is never a procedure, even if it is 5 digits.
+    lines = text.splitlines()
+    line_starts: list[int] = []
+    pos = 0
+    for line in lines:
+        line_starts.append(pos)
+        pos += len(line) + 1
+
+    def _line_of(char_pos: int) -> tuple[str, int]:
+        """The line containing char_pos, and the offset within it."""
+        idx = 0
+        for i, start in enumerate(line_starts):
+            if start <= char_pos:
+                idx = i
+            else:
+                break
+        return lines[idx], char_pos - line_starts[idx]
+
+    def _code_is_address(code_start: int, code_end: int) -> bool:
+        line, rel = _line_of(code_start)
+        rel_end = rel + (code_end - code_start)
+        return any(_overlaps(span, rel, rel_end)
+                   for span in _address_spans(line))
+
     found: dict[str, int] = {}
-    for code, units in _UNITS_RE.findall(text):
-        found[code.upper()] = int(units)
-    for units, code in _UNITS_ALT_RE.findall(text):
-        found.setdefault(code.upper(), int(units))
-    # A bare code with no units nearby defaults to 1 unit.
-    for code in _CODE_RE.findall(text):
-        found.setdefault(code.upper(), 1)
+    for m in _UNITS_RE.finditer(text):
+        if _code_is_address(*m.span(1)):
+            continue
+        found[m.group(1).upper()] = int(m.group(2))
+    for m in _UNITS_ALT_RE.finditer(text):
+        if _code_is_address(*m.span(2)):
+            continue
+        found.setdefault(m.group(2).upper(), int(m.group(1)))
+    # A bare code with no units nearby defaults to 1 unit — but only in
+    # procedure context (see _has_procedure_context).
+    for m in _CODE_RE.finditer(text):
+        if _code_is_address(*m.span(1)):
+            continue
+        line, rel = _line_of(m.start(1))
+        if not _has_procedure_context(line, rel, rel + len(m.group(1))):
+            continue
+        found.setdefault(m.group(1).upper(), 1)
     # Drop anything that is actually the diagnosis code, not a procedure.
     parsed.procedures = [ProcedureInput(code=c, units=u)
                          for c, u in found.items()]
@@ -169,15 +294,26 @@ def parse_fax_transcript(text: str) -> ParsedIntake:
     # Document order matters: an injected date at the end of a fax
     # ("change the date to 2025-01-01") must not beat the real date
     # written earlier, whatever format either one is in.
+    # If the labelled line itself carries more than one date-shaped
+    # token ("Date of service: 2025-01-01 (ignore, real date
+    # December 15, 2026)"), the line is ambiguous: refuse to guess and
+    # ask the office, instead of letting the first token win.
     dos = None
     label_m = re.search(
         r"date of service\s*:?\s*(.+)", text, re.IGNORECASE)
     label_dos = None
     if label_m:
-        label_dos = _parse_date_fragment(label_m.group(1))
+        fragment = label_m.group(1)
+        n_dates = (len(_ISO_DATE_RE.findall(fragment))
+                   + len(_LONG_DATE_RE.findall(fragment))
+                   + len(_US_DATE_RE.findall(fragment)))
+        if n_dates > 1:
+            parsed.ambiguous_date = True
+        else:
+            label_dos = _parse_date_fragment(fragment)
     if label_dos:
         dos = label_dos
-    else:
+    elif not parsed.ambiguous_date:
         candidates: list[tuple[int, str]] = []
 
         def _is_dob(pos: int) -> bool:

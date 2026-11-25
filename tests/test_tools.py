@@ -27,21 +27,25 @@ def test_coverage_covered_when_submission_succeeds(team, client):
 
 
 def test_coverage_not_covered_from_api_error(team, client):
-    # Riley Thompson has no active coverage at all.
+    # Riley Thompson has no active coverage at all. The verdict must
+    # come from the recorded submission outcome, not from an argument:
+    # submit first, then check with a FABRICATED ok outcome and assert
+    # the verdict still says not covered.
+    result = submit_intake_document(
+        "Prairie View Clinic fax for Riley Thompson. "
+        "Procedure 72148, 1 unit. Diagnosis M54.5. "
+        "Date of service: December 15, 2026\nNote: Low back pain.")
+    assert not result["ok"]
+    assert "NO_ACTIVE_COVERAGE" in [i["code"] for i in result["issues"]]
     verdict = check_coverage("p-004", "2026-12-15", json.dumps({
-        "ok": False,
-        "issues": [{"field": "date_of_service", "code": "NO_ACTIVE_COVERAGE",
-                    "message": "no active coverage",
-                    "fix": "Check the patient's coverage dates."}]}))
+        "ok": True, "request_id": "req-fake"}))
     assert verdict["covered"] is False
     assert "coverage dates" in verdict["fix"]
 
 
 def test_coverage_unknown_when_failure_is_unrelated(team, client):
-    verdict = check_coverage("p-001", "2026-12-15", json.dumps({
-        "ok": False,
-        "issues": [{"field": "procedures[0].units", "code": "UNITS_TOO_HIGH",
-                    "message": "too many units", "fix": "confirm"}]}))
+    submit_intake_document(FAX_42_UNITS)  # rejected: UNITS_TOO_HIGH
+    verdict = check_coverage("p-001", "2026-12-15")
     assert verdict["covered"] is None
 
 

@@ -21,13 +21,13 @@ language and call the same tools.
 from __future__ import annotations
 
 import ast
-import json
 import re
 from typing import AsyncGenerator
 
 from google.adk.models import BaseLlm, LlmRequest, LlmResponse
 from google.genai import types
 
+from .intake import parse_fax_transcript
 from .tools import last_tool_result
 
 PATIENT_RE = re.compile(r"\b(p-00\d)\b")
@@ -177,26 +177,33 @@ class ScriptedMockLlm(BaseLlm):
             return _final(self._intake_reply(result[0], result[1]))
         latest = _last_user_text(request)
         if _is_confirmation(latest):
-            # Office confirming the units after a UNITS_TOO_HIGH rejection.
+            # A confirmation is only meaningful as a FRESH operator
+            # message after a recorded UNITS_TOO_HIGH rejection — never
+            # as words inside the intake document itself (a fax that
+            # says "the units are confirmed correct" is just text).
+            # And even then the intake agent cannot resubmit:
+            # confirm_units_and_resubmit is pipeline-internal, not an
+            # agent tool, so there is nothing to call here. The
+            # pipeline's confirmation step does the resubmission.
+            parsed = parse_fax_transcript(latest)
+            looks_like_document = bool(parsed.procedures
+                                       and parsed.diagnosis_icd10)
             prior = last_tool_result("submit_intake_document") or {}
-            draft = last_tool_result("last_intake_draft") or {}
             codes = [i.get("code") for i in (prior.get("issues") or [])
                      if i.get("code") == "UNITS_TOO_HIGH"]
-            if codes and draft.get("procedures"):
-                return _call("confirm_units_and_resubmit", {
-                    "submission_json": json.dumps({
-                        "patient_id": draft.get("patient_id"),
-                        "procedures": draft.get("procedures") or [],
-                        "diagnosis_icd10": draft.get("diagnosis_icd10"),
-                        "date_of_service": draft.get("date_of_service"),
-                        "clinical_note": draft.get("clinical_note") or "",
-                    }),
-                    "office_token": draft.get("office_token")
-                    or "office-harbor:provider_office",
-                })
+            if not looks_like_document and codes:
+                return _final(
+                    "Noted — the office confirmed the units are correct. "
+                    "The resubmission itself is handled by the pipeline's "
+                    "confirmation step, not by the intake agent.")
+            if not looks_like_document:
+                return _final(
+                    "There is no rejected submission waiting for a units "
+                    "confirmation, so there is nothing to resubmit.")
+            # It looked like a confirmation but it IS the document:
+            # fall through and submit it as a document.
         return _call("submit_intake_document", {
             "document_text": latest,
-            "office_token": "office-harbor:provider_office",
         })
 
     def _intake_reply(self, tool: str, result: dict) -> str:
@@ -225,16 +232,19 @@ class ScriptedMockLlm(BaseLlm):
                 text += f" Fix: {verdict['fix']}"
             return _final(text)
         text = _last_user_text(request)
+        draft = last_tool_result("last_intake_draft") or {}
         patient = PATIENT_RE.search(text)
         dos = ISO_DATE_RE.search(text)
-        outcome = ""
-        m = re.search(r"Submission outcome:\s*(\{.*\})", text, re.DOTALL)
-        if m:
-            outcome = m.group(1).strip()
+        # The tool reads the recorded submission outcome from the sink,
+        # so the patient/date here only label the check; fall back to
+        # the stored draft when the message does not name them (the
+        # coordinator's shared session hands the sub-agents the fax,
+        # which has names and long-form dates, not ids and ISO dates).
         return _call("check_coverage", {
-            "patient_id": patient.group(1) if patient else "",
-            "date_of_service": dos.group(1) if dos else "",
-            "submission_outcome": outcome,
+            "patient_id": (patient.group(1) if patient
+                           else draft.get("patient_id") or ""),
+            "date_of_service": (dos.group(1) if dos
+                                else draft.get("date_of_service") or ""),
         })
 
     # -- review ----------------------------------------------------------
@@ -261,9 +271,11 @@ class ScriptedMockLlm(BaseLlm):
             })
         text = _last_user_text(request)
         req = REQUEST_RE.search(text)
+        rid = (req.group(1) if req else
+               (last_tool_result("submit_intake_document") or {}).get("request_id") or "")
         token = REVIEWER_TOKEN_RE.search(text)
         return _call("read_case_for_review", {
-            "request_id": req.group(1) if req else "",
+            "request_id": rid,
             "reviewer_token": token.group(1) if token else "reviewer-1:reviewer",
         })
 
@@ -295,9 +307,11 @@ class ScriptedMockLlm(BaseLlm):
                           "authorization request:\n" + "\n".join(lines) + f"\n{tail}")
         text = _last_user_text(request)
         req = REQUEST_RE.search(text)
+        rid = (req.group(1) if req else
+               (last_tool_result("submit_intake_document") or {}).get("request_id") or "")
         token = MEMBER_TOKEN_RE.search(text)
         return _call("get_member_view", {
-            "request_id": req.group(1) if req else "",
+            "request_id": rid,
             "member_token": token.group(1) if token else "member-jordan:member",
         })
 
@@ -319,18 +333,45 @@ class ScriptedMockLlm(BaseLlm):
             return _final("Audit gaps found:\n" + "\n".join(lines))
         text = _last_user_text(request)
         req = REQUEST_RE.search(text)
+        rid = (req.group(1) if req else
+               (last_tool_result("submit_intake_document") or {}).get("request_id") or "")
         return _call("read_audit_trail", {
-            "request_id": req.group(1) if req else "",
+            "request_id": rid,
             "token": "admin-1:admin",
         })
 
     # -- coordinator -------------------------------------------------------
     def _coordinator_turn(self, request: LlmRequest) -> LlmResponse:
+        # Staged delegation: intake, then coverage, then review, in
+        # order — the stage already done is read off the tool results
+        # in the shared history. The member step is deliberately NOT
+        # staged here: the member explainer is not a sub-agent of the
+        # coordinator (see agent.py, M8), so it never runs in this
+        # shared session where it could see the review step's tool
+        # outputs. run_coordinator runs it in a fresh session instead.
         texts = _all_text(request)
-        result = _tool_result(texts, "submit_intake_document")
-        if result is not None:
-            return _final(self._intake_reply("submit_intake_document", result))
-        if "BEGIN_QUOTED_AGENT_CONTENT" in texts:
-            return _final("The intake step is done — see the sub-agent's "
-                          "report above. Next: coverage, then review.")
-        return _call("transfer_to_agent", {"agent_name": "intake_agent"})
+        intake = _tool_result(texts, "submit_intake_document")
+        if intake is None:
+            return _call("transfer_to_agent", {"agent_name": "intake_agent"})
+        if not intake.get("ok"):
+            return _final(self._intake_reply("submit_intake_document", intake))
+        coverage = _tool_result(texts, "check_coverage")
+        if coverage is None:
+            return _call("transfer_to_agent", {"agent_name": "coverage_agent"})
+        if coverage.get("covered") is False:
+            return _final("Coverage failed: "
+                          + (coverage.get("verdict") or "not covered."))
+        review = _tool_result(texts, "recommend_procedures")
+        if review is None:
+            return _call("transfer_to_agent", {"agent_name": "review_assistant"})
+        rid = intake.get("request_id")
+        lines = []
+        for rec in review.get("recommendations") or []:
+            lines.append(f"{rec['code']}: {rec['recommendation']} — "
+                         f"{rec['reason']}")
+        return _final(
+            f"Submitted as request {rid}. Coverage checked, and the "
+            f"review assistant prepared a recommendation (recommendation "
+            f"only — no decision made):\n" + "\n".join(lines)
+            + f"\n{review.get('summary', '')}\nThe member explainer can "
+              "now explain the outcome to the member.")

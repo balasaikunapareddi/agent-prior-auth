@@ -39,13 +39,43 @@ def guard_member_message(text: str, forbidden: list[str]) -> str:
     """Return ``text`` unless it contains a forbidden string (the
     clinical note or a denial reason), in which case return the safe
     fallback. Matching is case-insensitive and ignores empty strings.
+
+    Two layers: a verbatim substring match, plus a near-verbatim
+    5-word-shingle match, so lightly rewording the note ("the patient
+    has low back pain, failed 6 weeks of physical therapy" sharing a
+    5-word run with the note) still trips the guard. LIMIT: a genuine
+    paraphrase that shares no 5-word run with the forbidden text
+    passes this guard — it is a verbatim/near-verbatim check, not a
+    semantic one. The first layer of defence remains the role-scoped
+    member view, which never hands the explainer the note at all.
     """
     lowered = text.lower()
     for secret in forbidden:
-        secret = (secret or "").strip().lower()
-        if secret and secret in lowered:
+        secret = (secret or "").strip()
+        if not secret:
+            continue
+        if secret.lower() in lowered:
+            return SAFE_MEMBER_FALLBACK
+        if _shares_shingle(secret, text):
             return SAFE_MEMBER_FALLBACK
     return text
+
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_SHINGLE_N = 5
+
+
+def _shingles(text: str) -> set[str]:
+    words = _WORD_RE.findall(text.lower())
+    return {" ".join(words[i:i + _SHINGLE_N])
+            for i in range(len(words) - _SHINGLE_N + 1)}
+
+
+def _shares_shingle(secret: str, text: str) -> bool:
+    """True when a 5-word run from the secret appears in the text."""
+    if len(_WORD_RE.findall(secret)) < _SHINGLE_N:
+        return False
+    return bool(_shingles(secret) & _shingles(text))
 
 
 def contains_agent_decision_claim(text: str) -> bool:

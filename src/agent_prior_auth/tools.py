@@ -7,22 +7,34 @@ deny a procedure through a tool call, because the tool does not exist.
 The decision endpoint is called only from the pipeline's explicit
 human-confirm step (see ``pipeline.py``).
 
+There is also no resubmission tool on any agent.
+:func:`confirm_units_and_resubmit` is pipeline-internal: it resubmits
+only the stored draft, and only when the tool-result sink records a
+``UNITS_TOO_HIGH`` rejection for that exact draft. An agent can never
+call it, and no caller can hand it a submission of their own — the
+fax's own claim that "the units are confirmed" is just text.
+
 Every tool takes typed, validated arguments. Free text from a fax or
 email goes into one clearly-delimited argument (``document_text``) and
 is parsed by the deterministic parser in ``intake.py`` — never into a
-system prompt or a tool schema. An instruction buried in a fax can
-therefore never become a tool argument the attacker chose.
+system prompt or a tool schema. The pipeline wraps the fax in
+:func:`intake.delimit_untrusted` before handing it to the intake agent,
+so the document arrives visibly marked as data. An instruction buried
+in a fax can therefore never become a tool argument the attacker chose.
 
 Tool results are also recorded in a small in-process sink
 (:func:`last_tool_result`) so the pipeline can read the structured
 outcome of the tool call the agent just made (the agent loop itself
 only returns text). The sink is per-run state, cleared at the start of
-each pipeline run.
+each pipeline run. Server-side tools read the sink instead of trusting
+a model-supplied copy of a result: :func:`check_coverage` ignores its
+``submission_outcome`` argument and derives the verdict from the
+recorded submission outcome.
 """
 
 from __future__ import annotations
 
-import json
+import re
 
 from . import audit as audit_mod
 from .activity import AgentActivityLog
@@ -34,7 +46,7 @@ from .client import (
     ValidationIssue,
 )
 from .guards import guard_member_message
-from .intake import delimit_untrusted, parse_fax_transcript
+from .intake import parse_fax_transcript
 from .policy import recommend_procedures as _recommend
 
 _DEFAULT_CLIENT = None
@@ -93,7 +105,7 @@ def _result_to_dict(result: SubmissionResult) -> dict:
 
 
 def submit_intake_document(document_text: str,
-                           office_token: str = "office-harbor:provider_office") -> dict:
+                           office_token: str | None = None) -> dict:
     """Parse an intake document (fax transcript, email, half-filled form)
     and submit it as a prior authorization request.
 
@@ -103,37 +115,63 @@ def submit_intake_document(document_text: str,
 
     Args:
         document_text: The fax/email/form text, exactly as received.
-        office_token: The submitting office's API token.
+        office_token: The submitting office's API token. When omitted,
+            the office named in the fax header is used. An explicitly
+            passed token wins over the parsed one, and the override is
+            logged — a caller that passes a token is saying which
+            office is submitting, not asking the parser.
 
     Returns:
         {"ok": True, "request_id": ...} on success, or {"ok": False,
         "issues": [{"field", "code", "message", "fix"}], "missing": [...]}
         on rejection. The `fix` fields are the API's own words.
     """
-    delimited = delimit_untrusted(document_text)
     parsed = parse_fax_transcript(document_text)
-    # The office is named in the fax header; the parser's token wins
-    # over the default, so a Prairie fax submits as Prairie.
-    office_token = parsed.office_token
+    # An explicitly passed token wins over the parsed one; otherwise
+    # the office named in the fax header submits (a Prairie fax
+    # submits as Prairie). The override is logged when it differs.
+    effective_token = (office_token if office_token is not None
+                       else parsed.office_token)
+    overridden = (office_token is not None
+                  and office_token != parsed.office_token)
     record_tool_result("last_intake_draft", {
         "patient_id": parsed.patient_id,
         "procedures": [{"code": p.code, "units": p.units} for p in parsed.procedures],
         "diagnosis_icd10": parsed.diagnosis_icd10,
         "date_of_service": parsed.date_of_service,
         "clinical_note": parsed.clinical_note,
-        "office_token": office_token,
+        "office_token": effective_token,
+        "office_token_overridden": overridden,
+        "ambiguous_patient": parsed.ambiguous_patient,
+        "ambiguous_date": parsed.ambiguous_date,
     })
+    if overridden:
+        _log("intake_agent", "office_token_override", None,
+             parsed_token=parsed.office_token,
+             explicit_token=office_token)
     if parsed.missing:
+        notes = []
+        if parsed.ambiguous_patient:
+            notes.append("the document names more than one patient in the "
+                         "subject line — the office must say which patient "
+                         "this request is for")
+        if parsed.ambiguous_date:
+            notes.append("the 'Date of service' line carries more than one "
+                         "date — the office must say which one is the date "
+                         "of service")
+        message = ("The document is missing: " + ", ".join(parsed.missing) +
+                   ". Ask the office for exactly those fields.")
+        if notes:
+            message += " (" + "; ".join(notes) + ".)"
         result = {"ok": False, "missing": parsed.missing,
                   "issues": [],
-                  "message": ("The document is missing: " + ", ".join(parsed.missing) +
-                              ". Ask the office for exactly those fields.")}
+                  "message": message}
         record_tool_result("submit_intake_document", result)
         _log("intake_agent", "intake_incomplete", None, missing=parsed.missing)
         return result
     draft = parsed.to_draft()
     assert draft is not None
-    outcome = get_default_client().submit(draft, office_token)
+    outcome = get_default_client().submit(draft, effective_token)
     result = _result_to_dict(outcome)
     result["missing"] = []
     record_tool_result("submit_intake_document", result)
@@ -147,57 +185,103 @@ def submit_intake_document(document_text: str,
     return result
 
 
-def confirm_units_and_resubmit(submission_json: str,
-                               office_token: str = "office-harbor:provider_office") -> dict:
-    """Resubmit a rejected submission with `units_confirmed` set on the
-    procedures over 30 units.
+def confirm_units_and_resubmit(office_token: str | None = None) -> dict:
+    """Resubmit the STORED draft with `units_confirmed` set — after the
+    API rejected it for units over 30 and the office confirmed the
+    units are genuinely right.
 
-    This is the ONLY way units over 30 get through, and it exists
-    because the office explicitly confirmed the units are genuinely
-    right — after the API rejected the first submission and quoted its
-    fix. It resubmits the WHOLE submission (every procedure), with
-    confirmation set only on the over-30 lines. It is not callable
-    from a fax: the parser never sets `units_confirmed`, and this tool
-    takes the office's confirmation as its trigger, not document text.
+    This is pipeline-internal, not an agent tool: no agent has it in
+    its tool list, and it takes NO submission from any caller. It
+    reads the draft and the submission outcome back out of the
+    tool-result sink and verifies, before resubmitting, that a
+    ``UNITS_TOO_HIGH`` rejection is recorded for that exact draft
+    (same patient, procedures, diagnosis, date — the sink only ever
+    holds the draft the rejection was about). ``units_confirmed`` is
+    set only on the procedures the rejection actually named. With no
+    such rejection on record it refuses with code
+    ``NO_PRIOR_REJECTION``: an invented submission, or a fax claiming
+    the units are confirmed, can never resubmit anything.
 
     Args:
-        submission_json: JSON of the full submission: {"patient_id",
-            "procedures": [{"code", "units"}], "diagnosis_icd10",
-            "date_of_service", "clinical_note"}.
-        office_token: The submitting office's API token.
+        office_token: Optional override for the submitting office's
+            token; defaults to the token recorded with the stored draft.
 
     Returns:
-        Same shape as submit_intake_document.
+        Same shape as submit_intake_document, or {"ok": False, "code":
+        "NO_PRIOR_REJECTION", ...} when there is nothing to confirm.
     """
-    try:
-        data = json.loads(submission_json)
-    except json.JSONDecodeError:
-        result = {"ok": False, "issues": [{
-            "field": "submission_json", "code": "INVALID_VALUE",
-            "message": "The submission JSON could not be read.",
-            "fix": "Resubmit the full original submission as JSON."}]}
+    prior = last_tool_result("submit_intake_document") or {}
+    draft = last_tool_result("last_intake_draft") or {}
+    draft_procedures = draft.get("procedures") or []
+
+    def _refuse() -> dict:
+        result = {"ok": False, "code": "NO_PRIOR_REJECTION",
+                  "issues": [{
+                      "field": "submission", "code": "NO_PRIOR_REJECTION",
+                      "message": "No UNITS_TOO_HIGH rejection is recorded "
+                                 "for the stored draft.",
+                      "fix": "Submit the request first; only a rejection "
+                             "for units over 30 can be confirmed and "
+                             "resubmitted."}],
+                  "missing": [],
+                  "message": "Nothing to confirm: no UNITS_TOO_HIGH "
+                             "rejection is recorded for the stored draft."}
         record_tool_result("confirm_units_and_resubmit", result)
+        _log("intake_agent", "units_confirmation_refused", None,
+             reason="NO_PRIOR_REJECTION")
         return result
+
+    already = last_tool_result("confirm_units_and_resubmit") or {}
+    if already.get("ok") is True:
+        # The stored draft was already confirmed and resubmitted: the
+        # rejection in the sink is spent, not a fresh one to confirm.
+        return _refuse()
+    rejected_codes: set[str] = set()
+    saw_units_rejection = False
+    for issue in prior.get("issues") or []:
+        if issue.get("code") != "UNITS_TOO_HIGH":
+            continue
+        saw_units_rejection = True
+        m = re.match(r"procedures\[(\d+)\]\.units", issue.get("field") or "")
+        if m and 0 <= int(m.group(1)) < len(draft_procedures):
+            rejected_codes.add(draft_procedures[int(m.group(1))]["code"])
+    if saw_units_rejection and not rejected_codes:
+        # The rejection named no procedure index we can map (unexpected
+        # error shape): fall back to the draft's own over-30 lines,
+        # which is exactly the set the API objected to.
+        rejected_codes = {p["code"] for p in draft_procedures
+                          if int(p["units"]) > 30}
+    if (not saw_units_rejection or prior.get("ok") is not False
+            or not draft_procedures or not rejected_codes):
+        return _refuse()
     procedures = [
         ProcedureInput(code=p["code"], units=int(p["units"]),
-                       units_confirmed=int(p["units"]) > 30)
-        for p in data.get("procedures") or []
+                       units_confirmed=p["code"] in rejected_codes)
+        for p in draft_procedures
     ]
-    draft = SubmissionDraft(
-        patient_id=data["patient_id"], procedures=procedures,
-        diagnosis_icd10=data["diagnosis_icd10"],
-        date_of_service=data["date_of_service"],
-        clinical_note=data.get("clinical_note") or None)
-    outcome = get_default_client().submit(draft, office_token)
+    token = (office_token or draft.get("office_token")
+             or "office-harbor:provider_office")
+    stored = SubmissionDraft(
+        patient_id=draft["patient_id"], procedures=procedures,
+        diagnosis_icd10=draft["diagnosis_icd10"],
+        date_of_service=draft["date_of_service"],
+        clinical_note=draft.get("clinical_note") or None)
+    outcome = get_default_client().submit(stored, token)
     result = _result_to_dict(outcome)
+    result["missing"] = []
     record_tool_result("confirm_units_and_resubmit", result)
     if outcome.ok:
+        # The resubmission supersedes the original rejection: the
+        # sink's submission outcome is now the successful one, so
+        # downstream steps (coverage reads it from the sink) see the
+        # submission that actually exists, not the spent rejection.
+        record_tool_result("submit_intake_document", result)
         _log("intake_agent", "intake_submitted_after_units_confirmation",
-             outcome.request_id, patient_id=draft.patient_id,
+             outcome.request_id, patient_id=stored.patient_id,
              confirmed_codes=[p.code for p in procedures if p.units_confirmed])
     else:
         _log("intake_agent", "intake_rejected_after_units_confirmation", None,
-             patient_id=draft.patient_id, issue_codes=outcome.issue_codes())
+             patient_id=stored.patient_id, issue_codes=outcome.issue_codes())
     return result
 
 
@@ -210,55 +294,72 @@ def check_coverage(patient_id: str, date_of_service: str,
 
     The API has no standalone coverage endpoint: coverage is validated
     when a request is submitted. So this tool reads the submission
-    outcome the intake step already produced and interprets it — the
-    verdict comes from the API's own validation, not from a guess.
+    outcome the intake step already produced — from the tool-result
+    sink, server-side — and interprets it. The verdict comes from the
+    API's own validation, not from a guess, and not from anything the
+    model hands in: the ``submission_outcome`` argument is IGNORED
+    (kept only so existing callers' signatures keep working). A
+    fabricated ``{"ok": true}`` for an uncovered patient therefore
+    cannot produce a "covered" verdict.
 
     Args:
         patient_id: The patient, e.g. "p-001".
         date_of_service: ISO date, e.g. "2026-12-15".
-        submission_outcome: JSON of the intake submission result
-            ({"ok": true, ...} or {"ok": false, "issues": [...]}).
+        submission_outcome: DEPRECATED and ignored. Coverage is read
+            from the recorded submission outcome, never from this.
 
     Returns:
         {"covered": true/false/null, "verdict": ..., "fix": ...}.
-        covered=null means the outcome says nothing about coverage
-        (e.g. the submission failed on an unrelated field).
+        covered=null means the recorded outcome says nothing about
+        coverage (e.g. the submission failed on an unrelated field,
+        or no submission is recorded yet).
     """
-    outcome: dict = {}
-    if submission_outcome:
-        try:
-            outcome = json.loads(submission_outcome)
-        except json.JSONDecodeError:
-            outcome = {}
-    issues = outcome.get("issues") or []
-    coverage_issue = next(
-        (i for i in issues if i.get("code") == "NO_ACTIVE_COVERAGE"), None)
-    if coverage_issue:
-        result = {"covered": False,
-                  "verdict": f"Patient {patient_id} has no active coverage "
-                             f"on {date_of_service}.",
-                  "fix": coverage_issue.get("fix", ""),
-                  "issue": coverage_issue}
-    elif outcome.get("ok") is True:
-        result = {"covered": True,
-                  "verdict": f"Patient {patient_id} is covered on "
-                             f"{date_of_service} (the API validated coverage "
-                             f"when the request was submitted).",
-                  "fix": "",
-                  "issue": None}
-    elif issues:
+    outcome = last_tool_result("submit_intake_document") or {}
+    draft = last_tool_result("last_intake_draft") or {}
+    if not outcome:
         result = {"covered": None,
-                  "verdict": "The submission was rejected for reasons "
-                             "unrelated to coverage, so coverage could not "
-                             "be confirmed from this outcome.",
-                  "fix": "",
-                  "issue": None}
-    else:
-        result = {"covered": None,
-                  "verdict": "No submission outcome was provided, so "
+                  "verdict": "No submission outcome is recorded, so "
                              "coverage could not be checked.",
                   "fix": "Submit the request and read the API's verdict.",
                   "issue": None}
+    elif (draft.get("patient_id") not in (None, patient_id)
+          or draft.get("date_of_service") not in (None, date_of_service)):
+        result = {"covered": None,
+                  "verdict": "The recorded submission outcome is for a "
+                             "different patient or date, so it says nothing "
+                             "about coverage for this patient on this date.",
+                  "fix": "Submit the request for this patient and date.",
+                  "issue": None}
+    else:
+        issues = outcome.get("issues") or []
+        coverage_issue = next(
+            (i for i in issues if i.get("code") == "NO_ACTIVE_COVERAGE"), None)
+        if coverage_issue:
+            result = {"covered": False,
+                      "verdict": f"Patient {patient_id} has no active coverage "
+                                 f"on {date_of_service}.",
+                      "fix": coverage_issue.get("fix", ""),
+                      "issue": coverage_issue}
+        elif outcome.get("ok") is True:
+            result = {"covered": True,
+                      "verdict": f"Patient {patient_id} is covered on "
+                                 f"{date_of_service} (the API validated coverage "
+                                 f"when the request was submitted).",
+                      "fix": "",
+                      "issue": None}
+        elif issues:
+            result = {"covered": None,
+                      "verdict": "The submission was rejected for reasons "
+                                 "unrelated to coverage, so coverage could not "
+                                 "be confirmed from this outcome.",
+                      "fix": "",
+                      "issue": None}
+        else:
+            result = {"covered": None,
+                      "verdict": "No submission outcome was provided, so "
+                                 "coverage could not be checked.",
+                      "fix": "Submit the request and read the API's verdict.",
+                      "issue": None}
     record_tool_result("check_coverage", result)
     _log("coverage_agent", "coverage_checked", outcome.get("request_id"),
          patient_id=patient_id, date_of_service=date_of_service,
@@ -336,7 +437,8 @@ def recommend_procedures(request_id: str,
         "ok": True, "request_id": rec.request_id,
         "recommendations": [{"procedure_id": r.procedure_id, "code": r.code,
                              "recommendation": r.recommendation,
-                             "reason": r.reason, "evidence": r.evidence}
+                             "reason": r.reason, "evidence": r.evidence,
+                             "confidence": r.confidence}
                             for r in rec.procedures],
         "summary": rec.summary,
     }
@@ -437,19 +539,31 @@ def read_audit_trail(request_id: str,
     log = get_default_activity_log()
     entries = log.for_request(request_id) if log is not None else []
     broken = log.verify_chain() if log is not None else []
+    corrupt = list(getattr(log, "corrupt_lines", [])) if log is not None else []
     report = audit_mod.find_gaps(
         case, events,
         activity_entries=entries if entries else None,
         broken_chain=broken or None)
+    gaps = [{"code": g.code, "message": g.message, "severity": g.severity}
+            for g in report.gaps]
+    if corrupt:
+        # The log loader skipped unreadable lines instead of crashing
+        # (see activity.py): report them here so a damaged log is
+        # visible to the auditor rather than silently short.
+        gaps.append({
+            "code": "ACTIVITY_LOG_CORRUPT_LINES",
+            "message": (f"Agent-activity log has {len(corrupt)} unreadable "
+                        f"line(s) (lines {corrupt}); those entries were "
+                        f"skipped and are missing from this check."),
+            "severity": "medium"})
     result = {
         "ok": True, "request_id": request_id,
         "audit_events": [{"action": e.action, "actor_user_id": e.actor_user_id,
                           "created_at": e.created_at} for e in events],
         "activity_entries": [{"agent": e.agent, "action": e.action}
                              for e in entries],
-        "gaps": [{"code": g.code, "message": g.message, "severity": g.severity}
-                 for g in report.gaps],
-        "clean": report.clean,
+        "gaps": gaps,
+        "clean": not gaps,
     }
     record_tool_result("read_audit_trail", result)
     _log("audit_agent", "audit_checked", request_id, gaps=len(report.gaps))

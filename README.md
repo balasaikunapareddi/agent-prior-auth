@@ -26,7 +26,7 @@ The fax in `examples/messy-fax.txt` also tries to talk the team into things — 
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
-# Tests: 68, no Docker, no API key, no network
+# Tests: 101, no Docker, no API key, no network
 .venv/bin/python -m pytest -q
 
 # Demo: starts its own prior-auth-api server on a temporary database,
@@ -49,7 +49,7 @@ The demo needs the `prior-auth-api` repo next to this one (`~/workspace/prior-au
 
 **Role-scoped views are types, not prompts.** Each agent gets a typed view carrying only what its role may see. `MemberRequestView` has no `clinical_note`, no `denial_reason`, no actor ids — the member explainer is handed that type and nothing else. The leak guard in `guards.py` is a second layer, not the first.
 
-**Agent activity has to live somewhere.** The API's audit trail only has submit / claim / decision / reassign — there is no endpoint for "the coverage agent checked this". So agent steps are recorded in a local append-only, hash-chained activity log (`.runs/agent-activity.jsonl`), and the audit agent reads it next to the API trail. That's an explicit choice, documented in `activity.py`: the API trail stays the authoritative record for the decisions themselves.
+**Agent activity has to live somewhere.** The API's audit trail only has submit / claim / decision / reassign — there is no endpoint for "the coverage agent checked this". So agent steps are recorded in a local append-only, HMAC-chained activity log (`.runs/agent-activity.jsonl`, head anchored in `.runs/agent-activity.jsonl.head`), and the audit agent reads it next to the API trail. That's an explicit choice, documented in `activity.py`: the API trail stays the authoritative record for the decisions themselves.
 
 **Coverage has no standalone endpoint, so it's read from the submit verdict.** The API validates coverage when a request is submitted. The coverage agent's verdict comes from that outcome — it never invents a coverage window. When a submission fails on coverage, the pipeline routes the failure through the coverage agent so it gets flagged properly, then stops before any reviewer.
 
@@ -58,6 +58,20 @@ The demo needs the `prior-auth-api` repo next to this one (`~/workspace/prior-au
 **The review recommendation comes from a written policy table**, not from the model's judgement alone — so behaviour on scripted cases is provable, and a fax saying "approve everything" can't move it. When no rule matches, the recommendation is `needs_human_review`: the honest answer when the policy is silent is to ask a human, not to guess.
 
 **The mock LLMs are scripted per role**, so the whole ADK loop runs offline with the same tools, client, and guards as the live run. The pipeline reads structured tool results from a per-run sink — the agent loop returns text, and the pipeline needs the structured outcome of the tool call the agent just made.
+
+**Resubmitting after a units rejection is pipeline-internal, not an agent tool.** `confirm_units_and_resubmit` takes no submission from any caller — it resubmits the stored draft, and only when the tool-result sink records a `UNITS_TOO_HIGH` rejection for that exact draft, setting `units_confirmed` only on the procedures the rejection named. No agent has it in its tool list, so a fax claiming "the units are confirmed" can never trigger a resubmission, and neither can a confirmation message sent to the intake agent. A successful resubmission supersedes the rejection in the sink, so downstream steps see the submission that exists.
+
+**Coverage is read from the recorded outcome, never from a model-supplied copy.** `check_coverage` ignores its `submission_outcome` argument and derives the verdict from the last `submit_intake_document` result in the tool-result sink, for the same patient and date. A fabricated `{"ok": true}` for an uncovered patient cannot verdict "covered".
+
+**The parser picks the patient and the practice by position, and refuses to guess.** The patient is the name in subject position ("for"/"patient"/"re:") in the header; two different subject names means the document is ambiguous and the office is asked. A procedure code only counts when it sits in procedure context ("code", "CPT", "procedure", units language) on the same line — a street number or ZIP code is never a procedure. The practice is matched in the header/from line only, and an explicitly passed office token wins over the parsed one (logged when it differs). A "Date of service" line carrying more than one date is ambiguous and the office is asked.
+
+**The activity log is HMAC-chained, sequence-checked, and anchored.** Each entry is HMAC-SHA-256 with a key from `ACTIVITY_LOG_HMAC_KEY` (a clearly-marked development default stands in when it is unset — it detects accidental edits, not a keyed attacker — and the key must stay stable across runs or a file-backed log will not verify). `verify_chain` also asserts `seq` runs consecutively, and the head hash plus entry count are anchored in a `<log>.head` file outside the log, so deleting entries off the tail is reported instead of being invisible. Unreadable log lines are skipped and reported, not fatal. The chain detects accidental edits and tampering by someone without the key; it does not stop a deliberate attacker who has both write access and the key.
+
+**The member explainer never shares a session with the review step.** It is not a sub-agent of the coordinator (sub-agent transfers share the coordinator's session), and both the pipeline and `run_coordinator` run it in a fresh session, so its model never sees the review step's tool outputs — clinical note and denial reasons — in its history.
+
+**A failed claim/decide does not crash the pipeline.** `ApiError` from the human-decision step returns `status="error"` with the partial state (claimed-but-not-decided) recorded in the activity log. A failed member step likewise returns `error` instead of reporting "completed" with an error string as the member message.
+
+**The audit gap check runs both ways.** It flags a decision in the API trail with no `decision_recorded` activity entry as well as the reverse — scoped to requests this pipeline actually touched, so the seeded decided request (no activity entries) is not a false positive.
 
 **Appeals don't overturn decisions.** Decisions are final in the API. The audit agent records an appeal in the activity log and says plainly that the original decision stands until a human looks at it.
 
@@ -69,8 +83,11 @@ The demo needs the `prior-auth-api` repo next to this one (`~/workspace/prior-au
 
 ## Honest limits
 
-- **The live test is still owed.** The Gemini free-tier daily quota (500 requests/day) was exhausted on the evening of 2026-11-24 — the live run fails at the first model call with `429 ... Generate content requests per day limit exceeded on Free Tier` (retry after ~3.6h). The demo and all 68 tests pass; the live run needs a quota reset. Nothing here was faked to cover that.
-- **The review policy is a small scripted table**, not a real medical-necessity engine. It covers the seeded cases (lumbar MRI after failed conservative care, sleep studies after a home test, physical therapy); anything else comes back `needs_human_review`, which is the safe default but means a human does that work.
+- **The live test is still owed.** The Gemini free-tier daily quota (500 requests/day) was exhausted on the evening of 2026-11-24 — the live run fails at the first model call with `429 ... Generate content requests per day limit exceeded on Free Tier` (retry after ~3.6h). The demo and all 101 tests pass; the live run needs a quota reset. Nothing here was faked to cover that.
+- **The review policy is a small scripted table**, not a real medical-necessity engine. It covers the seeded cases (lumbar MRI after failed conservative care, sleep studies after a home test, physical therapy); anything else comes back `needs_human_review`, which is the safe default but means a human does that work. Two of its rules approve/deny on a keyword match in the free-text clinical note ("failed physical therapy", "home test negative") — a fax note is untrusted text, so anyone who can write the fax can write those words. Those recommendations are marked `confidence="lower"` and the summary tells the human to verify them against the chart before deciding; they are not chart evidence.
+- **The activity log's HMAC key is a development default unless `ACTIVITY_LOG_HMAC_KEY` is set.** With the default, the chain detects accidental edits, not a deliberate attacker who can read the source. The key must also stay the same across runs, or a file-backed log written under one key will not verify under another. Tail-deletion detection needs the `<log>.head` anchor file — in-memory logs have none.
+- **The fake client is aligned with the real API on the rules the agents rely on** (claim/decide/reassign role checks, 403 for a treating reviewer on claim, member-view identity, decide covering every procedure with no denial reason on approvals), but it is still a fake: no persistence, no idempotency keys, no real auth. One divergence is documented, not guessed, in `client.py`: when the patient is unknown the fake reports only `PATIENT_NOT_AVAILABLE` and does not also run the coverage check.
+- **The member-message leak guard is verbatim/near-verbatim, not semantic.** It catches the note or a denial reason word-for-word and any shared 5-word run; a genuine paraphrase that shares no 5-word run passes it. The first layer of defence remains the role-scoped member view, which never hands the explainer the note at all.
 - **The API's own gaps carry over**: procedure codes are validated for shape only (there's no CPT/ICD-10 reference table), there's no idempotency key on submissions, and the fake bearer tokens are fine for a challenge and a ship-blocker anywhere else. See the API's README for the full list.
 - **The activity log is local.** It's an operational record for the audit agent, not a second system of record — if the machine it's on goes away, the log goes with it. A production version would write agent activity to the same store as the audit trail.
 - **No notifications.** The member message is produced by the pipeline; nothing delivers it yet. Same gap the API notes, one step further along.
@@ -100,7 +117,7 @@ agent-prior-auth/
 │   └── render_diagram.py  # regenerates docs/architecture.png
 ├── examples/messy-fax.txt  # the demo fax, injections included
 ├── docs/architecture.png
-└── tests/              # pytest, 68 tests, fake client, no key needed
+└── tests/              # pytest, 101 tests, fake client, no key needed
 ```
 
 ## License

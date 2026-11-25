@@ -398,6 +398,20 @@ class FakePriorAuthClient:
     ``today`` is injectable so date tests do not depend on the day the
     suite runs. Seeded with one queued and one decided request, mirroring
     the real seed data, so audit-gap tests have something real to read.
+
+    Known divergences from the real API (kept deliberately small; the
+    rest of the rules are aligned — claim/decide/reassign role checks,
+    the 403 for a treating reviewer on claim, member-view identity
+    checks, and decide requiring every procedure with no denial reason
+    on approvals):
+
+    * When the patient is unknown, the fake reports only
+      ``PATIENT_NOT_AVAILABLE`` and does not also run the coverage
+      check; the real API's behaviour for an unknown patient is
+      unverified, so this is documented, not aligned by guessing.
+    * The fake has no persistence, no idempotency keys, and no real
+      auth — tokens are the same ``<user_id>:<role>`` fakes the API
+      itself uses.
     """
 
     def __init__(self, today: date | None = None):
@@ -463,8 +477,30 @@ class FakePriorAuthClient:
     def _user_of(self, token: str) -> str:
         return token.split(":", 1)[0]
 
+    def _role_of(self, token: str) -> str:
+        return token.split(":", 1)[1] if ":" in token else ""
+
+    def _require_role(self, token: str, role: str) -> None:
+        if self._role_of(token) != role:
+            raise ApiError(403, "FORBIDDEN",
+                           f"This endpoint needs a {role} token.")
+
     def _conflict(self, token: str, patient_id: str) -> bool:
         return patient_id in _FAKE_TREATS.get(self._user_of(token), set())
+
+    def _claimable_request(self, request_id: str, token: str) -> dict:
+        """Claim/decide: a treating reviewer gets a 403
+        REVIEWER_TREATS_PATIENT, as the real API does (not the 404
+        reads get), and only a reviewer token may claim or decide."""
+        self._require_role(token, "reviewer")
+        req = self._requests.get(request_id)
+        if req is None:
+            raise NotFound("Request not found.")
+        if self._conflict(token, req["patient_id"]):
+            raise ApiError(403, "REVIEWER_TREATS_PATIENT",
+                           "A reviewer who treats the patient cannot "
+                           "claim or decide this request.")
+        return req
 
     # -- health ----------------------------------------------------------
     def health(self) -> dict:
@@ -583,10 +619,15 @@ class FakePriorAuthClient:
         return _to_request_view(self._visible_request(request_id, token))
 
     def get_member_view(self, request_id: str, member_token: str) -> MemberRequestView:
+        self._require_role(member_token, "member")
         req = self._visible_request(request_id, member_token)
         member_patient = {"member-jordan": "p-001", "member-casey": "p-003"}.get(
             self._user_of(member_token))
-        if member_patient is not None and req["patient_id"] != member_patient:
+        if member_patient is None:
+            # A member token the fake does not know cannot be matched
+            # to a patient: it sees nothing.
+            raise NotFound("Request not found.")
+        if req["patient_id"] != member_patient:
             raise NotFound("Request not found.")
         return _to_member_view(req)
 
@@ -615,7 +656,7 @@ class FakePriorAuthClient:
 
     # -- review ------------------------------------------------------------------
     def claim(self, request_id: str, reviewer_token: str) -> RequestView:
-        req = self._visible_request(request_id, reviewer_token)
+        req = self._claimable_request(request_id, reviewer_token)
         if req["status"] == "decided":
             raise ApiError(409, "ALREADY_DECIDED", "This request has already been decided.")
         if req["status"] == "claimed":
@@ -630,26 +671,38 @@ class FakePriorAuthClient:
 
     def decide(self, request_id: str, reviewer_token: str,
                decisions: list[ProcedureDecision]) -> RequestView:
-        req = self._visible_request(request_id, reviewer_token)
+        req = self._claimable_request(request_id, reviewer_token)
         if req["status"] == "decided":
             raise ApiError(409, "ALREADY_DECIDED", "This request has already been decided.")
         if req["status"] != "claimed" or req["claimed_by_user_id"] != self._user_of(reviewer_token):
             raise ApiError(409, "NOT_THE_CLAIMING_REVIEWER",
                            "Only the claiming reviewer can decide this request.")
         by_id = {p["id"]: p for p in req["procedures"]}
+        # Validate everything before mutating anything, as the real API
+        # does: decisions must cover EVERY procedure, approvals must
+        # not carry a denial reason, denials need one.
+        decided_ids = {d.procedure_id for d in decisions}
+        if decided_ids != set(by_id):
+            raise ApiError(422, "INVALID_VALUE",
+                           "Decisions must cover every procedure on the request.")
         for d in decisions:
             proc = by_id.get(d.procedure_id)
             if proc is None:
                 raise ApiError(422, "INVALID_VALUE", f"Unknown procedure {d.procedure_id}.")
+            if d.decision.lower() not in ("approved", "denied"):
+                raise ApiError(422, "INVALID_VALUE", f"Unknown decision '{d.decision}'.")
+            if d.decision.lower() == "approved" and d.denial_reason:
+                raise ApiError(422, "INVALID_VALUE",
+                               "Approvals must not carry a denial reason.")
+            if d.decision.lower() == "denied" and not d.denial_reason:
+                raise ApiError(422, "INVALID_VALUE", "Denials need a reason.")
+        for d in decisions:
+            proc = by_id[d.procedure_id]
             if d.decision.lower() == "approved":
                 proc["status"] = "approved"
-            elif d.decision.lower() == "denied":
-                if not d.denial_reason:
-                    raise ApiError(422, "INVALID_VALUE", "Denials need a reason.")
+            else:
                 proc["status"] = "denied"
                 proc["denial_reason"] = d.denial_reason
-            else:
-                raise ApiError(422, "INVALID_VALUE", f"Unknown decision '{d.decision}'.")
         req["status"] = "decided"
         req["decided_by_user_id"] = self._user_of(reviewer_token)
         req["outcome"] = ("approved" if all(p["status"] == "approved" for p in req["procedures"])
@@ -664,6 +717,7 @@ class FakePriorAuthClient:
         return _to_request_view(req)
 
     def reassign(self, request_id: str, admin_token: str, reviewer_id: str) -> RequestView:
+        self._require_role(admin_token, "admin")
         req = self._requests.get(request_id)
         if req is None:
             raise NotFound("Request not found.")

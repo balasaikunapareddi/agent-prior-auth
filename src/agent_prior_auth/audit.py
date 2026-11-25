@@ -50,10 +50,17 @@ class AuditReport:
 def find_gaps(request: RequestView, audit_events: list[AuditEventView],
               activity_entries: list | None = None,
               broken_chain: list[int] | None = None) -> AuditReport:
-    """Deterministic gap check for one request."""
+    """Deterministic gap check for one request, in both directions:
+    decisions in the API trail that the activity log never recorded,
+    and decisions the activity log recorded that never reached the API
+    trail. The reverse check only runs when this pipeline actually
+    touched the request (``activity_entries`` non-empty): the seeded
+    decided request has no activity entries at all, and flagging it
+    would be a false positive, not a gap."""
     gaps: list[AuditGap] = []
     actions = [e.action for e in audit_events]
-    actors = {e.action: e.actor_user_id for e in audit_events}
+    decided_actors = {e.actor_user_id for e in audit_events
+                      if e.action == "decided"}
 
     if request.status == "decided":
         if "decided" not in actions:
@@ -64,12 +71,12 @@ def find_gaps(request: RequestView, audit_events: list[AuditEventView],
             gaps.append(AuditGap(
                 "DECIDED_WITHOUT_APPROVER",
                 "Request is decided but no decider is recorded on the request."))
-        elif ("decided" in actors
-              and actors["decided"] != request.decided_by_user_id):
+        elif (decided_actors
+              and request.decided_by_user_id not in decided_actors):
             gaps.append(AuditGap(
                 "DECIDER_MISMATCH",
-                f"Audit 'decided' event was by {actors['decided']} but the "
-                f"request records {request.decided_by_user_id} as decider."))
+                f"No audit 'decided' event was by "
+                f"{request.decided_by_user_id}, the request's decider."))
         if "claimed" not in actions:
             gaps.append(AuditGap(
                 "DECIDED_WITHOUT_CLAIM",
@@ -87,13 +94,19 @@ def find_gaps(request: RequestView, audit_events: list[AuditEventView],
         gaps.append(AuditGap(
             "ACTIVITY_LOG_TAMPERED",
             f"Agent-activity hash chain is broken at entries {broken_chain}."))
-    if activity_entries is not None:
+    if activity_entries is not None and activity_entries:
         activity_actions = {e.action for e in activity_entries}
         if "decision_recorded" in activity_actions and "decided" not in actions:
             gaps.append(AuditGap(
                 "DECISION_IN_ACTIVITY_NOT_AUDIT",
                 "The activity log says a decision was recorded, but the API "
                 "audit trail has no 'decided' event."))
+        if "decided" in actions and "decision_recorded" not in activity_actions:
+            gaps.append(AuditGap(
+                "DECISION_IN_AUDIT_NOT_ACTIVITY",
+                "The API audit trail has a 'decided' event, but the "
+                "agent-activity log has no 'decision_recorded' entry for "
+                "this request."))
     return AuditReport(
         request_id=request.id, gaps=gaps,
         audit_events=len(audit_events),

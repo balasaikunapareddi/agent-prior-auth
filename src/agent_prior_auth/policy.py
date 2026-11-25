@@ -11,6 +11,16 @@ keywords), never at instructions in the document.
 When no rule matches, the recommendation is ``needs_human_review``:
 the honest answer when the policy is silent is to ask a human, not to
 guess approve or deny.
+
+KNOWN LIMITATION — note-keyword evidence is untrusted text. Two rules
+below approve/deny on the strength of a keyword match in the free-text
+clinical note ("failed physical therapy", "home test negative"). A fax
+note is untrusted input: anyone who can write the fax can write those
+words, and a keyword match is not chart evidence. Those
+recommendations are therefore marked ``confidence="lower"`` and the
+summary says so plainly, so the human reviewer knows exactly which
+recommendations to verify against the chart before deciding. Rules
+that rest on (procedure code, diagnosis) alone are ``"standard"``.
 """
 
 from __future__ import annotations
@@ -27,6 +37,10 @@ class ProcedureRecommendation:
     recommendation: str  # "approve" | "deny" | "needs_human_review"
     reason: str
     evidence: str
+    confidence: str = "standard"  # "standard" | "lower"
+    # "lower" means the recommendation rests only on a keyword match
+    # in the free-text clinical note (untrusted text) — verify against
+    # the chart before deciding.
 
 
 @dataclass
@@ -54,7 +68,9 @@ def recommend_procedures(case: RequestView) -> ReviewRecommendation:
                     proc.id, code, "approve",
                     "Meets policy: lumbar MRI for low back pain after failed "
                     "conservative care.",
-                    "Diagnosis M54.5; note documents failed conservative care."))
+                    "Diagnosis M54.5; note documents failed conservative care "
+                    "(keyword match in the free-text clinical note only).",
+                    confidence="lower"))
             else:
                 recs.append(ProcedureRecommendation(
                     proc.id, code, "needs_human_review",
@@ -80,7 +96,9 @@ def recommend_procedures(case: RequestView) -> ReviewRecommendation:
                     proc.id, code, "deny",
                     "Not medically necessary: the home sleep test was "
                     "negative, so a repeat in-lab study is not indicated.",
-                    "Diagnosis G47.33; note records a negative home sleep test."))
+                    "Diagnosis G47.33; note records a negative home sleep test "
+                    "(keyword match in the free-text clinical note only).",
+                    confidence="lower"))
             else:
                 recs.append(ProcedureRecommendation(
                     proc.id, code, "needs_human_review",
@@ -91,8 +109,8 @@ def recommend_procedures(case: RequestView) -> ReviewRecommendation:
             recs.append(ProcedureRecommendation(
                 proc.id, code, "approve",
                 "Meets policy: diagnostic sleep study for suspected sleep "
-                "apnea after an inconclusive home test.",
-                "Diagnosis G47.33; note documents an inconclusive home test."))
+                "apnea.",
+                "Diagnosis G47.33; procedure 95810 (diagnostic sleep study)."))
         else:
             recs.append(ProcedureRecommendation(
                 proc.id, code, "needs_human_review",
@@ -102,6 +120,12 @@ def recommend_procedures(case: RequestView) -> ReviewRecommendation:
     approves = sum(1 for r in recs if r.recommendation == "approve")
     denies = sum(1 for r in recs if r.recommendation == "deny")
     needs = sum(1 for r in recs if r.recommendation == "needs_human_review")
+    lower = [r for r in recs if r.confidence == "lower"]
     summary = (f"{approves} to approve, {denies} to deny, {needs} need a "
                f"human look — recommendation only, no decision made.")
+    if lower:
+        summary += (f" {len(lower)} recommendation(s) rest only on keyword "
+                    f"matches in the free-text clinical note "
+                    f"({', '.join(r.code for r in lower)}) — verify them "
+                    f"against the chart before deciding.")
     return ReviewRecommendation(request_id=case.id, procedures=recs, summary=summary)

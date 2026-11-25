@@ -63,9 +63,23 @@ def main() -> int:
                         "confirmed the 42 units",
                         result.status in ("completed",),
                         f"status={result.status} request={result.request_id}")
+        # The rejection itself — not just the word "units_confirmed"
+        # somewhere in the concatenated intake text: the first intake
+        # reply must name UNITS_TOO_HIGH, and the activity log must
+        # have recorded the rejection with that issue code.
+        first_intake_reply = result.intake_text.split(
+            "[office confirms")[0]
+        rejected = [e for e in log.entries
+                    if e.action == "intake_rejected"]
+        rejection_line = next(
+            (ln for ln in first_intake_reply.splitlines()
+             if "UNITS_TOO_HIGH" in ln), "")
         all_ok &= check("intake: rejection quoted the API's own fix",
-                        "units_confirmed" in result.intake_text,
-                        result.intake_text.splitlines()[-1][:100] if result.intake_text else "")
+                        "UNITS_TOO_HIGH" in first_intake_reply
+                        and any("UNITS_TOO_HIGH" in
+                                (e.details.get("issue_codes") or [])
+                                for e in rejected),
+                        rejection_line[:120] or "no UNITS_TOO_HIGH rejection recorded")
         all_ok &= check("coverage: patient covered on the date of service",
                         "covered" in result.coverage_text.lower(),
                         result.coverage_text[:120])

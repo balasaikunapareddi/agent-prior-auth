@@ -38,7 +38,10 @@ def test_parses_units_both_word_orders():
 
 
 def test_bare_code_defaults_to_one_unit():
-    parsed = parse_fax_transcript("Jordan Ellis, 72148, M54.5, December 15, 2026")
+    # A bare code still defaults to 1 unit — but only in procedure
+    # context (see test_review_findings for the no-context case).
+    parsed = parse_fax_transcript(
+        "Jordan Ellis, procedure 72148, M54.5, December 15, 2026")
     assert [(p.code, p.units) for p in parsed.procedures] == [("72148", 1)]
 
 
