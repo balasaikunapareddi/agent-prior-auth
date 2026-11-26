@@ -23,7 +23,13 @@ Stage order, and who does what:
    plain-language message. The finished text passes through the leak
    guard (clinical note / denial reason verbatim → safe fallback).
 6. Audit — the audit agent cross-checks the API audit trail against
-   the agent-activity log and reports gaps.
+   the agent-activity log and reports gaps. It also runs the
+   reviewer-pattern check (reviewer_patterns.py): decisions that land
+   implausibly fast after a recommendation, and reviewers whose
+   agreement with recommendations is near-total over a meaningful
+   sample, are flagged in the log and in the result. The flags are
+   advisory — they are raised AFTER the decision above and can never
+   change it.
 
 Every stage writes to the agent-activity log, so the audit step (and
 any human afterwards) can see what each agent did, when, and on which
@@ -56,6 +62,10 @@ class PipelineResult:
     member_message: str = ""
     audit_text: str = ""
     audit_gaps: list[dict] = field(default_factory=list)
+    # Advisory reviewer-pattern flags from the audit step (rubber-stamp
+    # signals for a human supervisor — not gaps, not proof of
+    # misconduct, and they never change the decision just made).
+    reviewer_flags: list[dict] = field(default_factory=list)
     activity_entries: int = 0
     note: str = ""
 
@@ -280,6 +290,7 @@ def run_pipeline(fax_text: str, *, client, activity_log: AgentActivityLog | None
         f"Check the audit trail for request {request_id}.")
     trail = last_tool_result("read_audit_trail") or {}
     result.audit_gaps = trail.get("gaps") or []
+    result.reviewer_flags = trail.get("reviewer_flags") or []
     result.status = "completed"
     result.activity_entries = len(log.entries)
     return result

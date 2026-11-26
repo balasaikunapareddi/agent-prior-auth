@@ -322,15 +322,22 @@ class ScriptedMockLlm(BaseLlm):
             trail = result[1]
             if not trail.get("ok"):
                 return _final(f"I couldn't read the audit trail: {trail.get('error')}")
+            flag_lines = [
+                f"{f['code']} ({f['reviewer']}): {f['message']}"
+                for f in trail.get("reviewer_flags") or []]
+            flag_tail = (
+                "\nAdvisory reviewer-pattern flags for a human supervisor "
+                "to review (a pattern to review, not proof of misconduct):\n"
+                + "\n".join(flag_lines)) if flag_lines else ""
             if trail.get("clean"):
                 return _final(
                     f"Audit trail for {trail.get('request_id')} is clean: "
                     f"{len(trail.get('audit_events') or [])} audit events, "
                     f"{len(trail.get('activity_entries') or [])} agent-activity "
-                    "entries, no gaps found.")
+                    "entries, no gaps found." + flag_tail)
             lines = [f"{g['code']}: {g['message']}"
                      for g in trail.get("gaps") or []]
-            return _final("Audit gaps found:\n" + "\n".join(lines))
+            return _final("Audit gaps found:\n" + "\n".join(lines) + flag_tail)
         text = _last_user_text(request)
         req = REQUEST_RE.search(text)
         rid = (req.group(1) if req else

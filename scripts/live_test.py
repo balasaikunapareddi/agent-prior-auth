@@ -14,8 +14,13 @@ Asserts, all against the live run:
    lands in the API as approved, with a decided audit event.
 5. The member message names the approvals and carries neither the
    clinical note nor any denial reason.
-6. The audit agent reports a clean trail, and the activity log's hash
-   chain verifies.
+6. The audit agent reports a clean trail (no gaps), and the activity
+   log's hash chain verifies. Reviewer-pattern flags are NOT gaps:
+   the harness confirms the decision seconds after the recommendation,
+   so an advisory FAST_DECISION flag for reviewer-1 is CORRECT
+   behaviour from the v0.2.0 rubber-stamp check, not a failure — the
+   live test asserts the flags are advisory-only and that the
+   decision stands, rather than asserting no flags exist.
 
 Writes .runs/live/attempt-N/report.json and prints [live] lines.
 Exits non-zero on the first failed assertion. If Gemini's quota is
@@ -69,6 +74,7 @@ def main() -> int:
         report["review_text"] = result.review_text
         report["member_message"] = result.member_message
         report["audit_text"] = result.audit_text
+        report["reviewer_flags"] = result.reviewer_flags
 
         check(result.status == "completed", "pipeline completed",
               f"status={result.status} note={result.note}")
@@ -102,6 +108,17 @@ def main() -> int:
               "member message carries no clinical note", result.member_message[:160])
         check(result.audit_gaps == [], "audit agent reports no gaps",
               str(result.audit_gaps))
+        # v0.2.0: reviewer-pattern flags are advisory oversight
+        # signals, not gaps and not failures. The harness's
+        # human-confirmed decision legitimately lands seconds after
+        # the recommendation, so a FAST_DECISION flag here is the
+        # rubber-stamp check working — assert only that every flag is
+        # advisory-worded and that flag events are in the log with
+        # the chain still intact (checked below).
+        check(all("not proof of misconduct" in (f.get("advisory") or "")
+                  for f in result.reviewer_flags),
+              "reviewer-pattern flags are advisory only",
+              str([f["code"] for f in result.reviewer_flags]))
         check(log.verify_chain() == [], "activity log hash chain intact",
               f"entries={result.activity_entries}")
 

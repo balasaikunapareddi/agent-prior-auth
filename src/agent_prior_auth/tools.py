@@ -48,6 +48,7 @@ from .client import (
 from .guards import guard_member_message
 from .intake import parse_fax_transcript
 from .policy import recommend_procedures as _recommend
+from .reviewer_patterns import analyze_reviewer_patterns
 
 _DEFAULT_CLIENT = None
 _DEFAULT_LOG: AgentActivityLog | None = None
@@ -443,8 +444,19 @@ def recommend_procedures(request_id: str,
         "summary": rec.summary,
     }
     record_tool_result("recommend_procedures", result)
+    # The recommendation is recorded WITH its per-procedure content
+    # and the reviewer it was prepared for: the audit agent's
+    # reviewer-pattern check (reviewer_patterns.py) measures decision
+    # latency and recommendation/decision agreement from this entry
+    # and the pipeline's `decision_recorded` entry, so both have to
+    # be in the log with timestamps — which every log entry carries.
     _log("review_assistant", "recommendation_prepared", request_id,
-         summary=rec.summary)
+         summary=rec.summary,
+         reviewer=reviewer_token.split(":")[0],
+         recommendations=[{"procedure_id": r["procedure_id"],
+                           "code": r["code"],
+                           "recommendation": r["recommendation"]}
+                          for r in result["recommendations"]])
     return result
 
 
@@ -527,7 +539,11 @@ def read_audit_trail(request_id: str,
 
     Returns:
         {"ok": True, "audit_events": [...], "activity_entries": [...],
-        "gaps": [{code, message, severity}], "clean": bool}
+        "gaps": [{code, message, severity}], "clean": bool,
+        "reviewer_flags": [...], "reviewer_stats": [...]}
+        The reviewer flags are advisory oversight signals (see
+        reviewer_patterns.py): a pattern for a human supervisor to
+        review, not proof of misconduct, and never a gap.
     """
     try:
         events = get_default_client().get_audit(request_id, token)
@@ -540,10 +556,25 @@ def read_audit_trail(request_id: str,
     entries = log.for_request(request_id) if log is not None else []
     broken = log.verify_chain() if log is not None else []
     corrupt = list(getattr(log, "corrupt_lines", [])) if log is not None else []
+    # Reviewer-pattern check: over the WHOLE log, not just this
+    # request — agreement rates and rubber-stamping are patterns
+    # across a reviewer's history. Flags are computed BEFORE any flag
+    # events are written (flag events are not rec/decision events, so
+    # they could never feed the analysis anyway), then written into
+    # the log as first-class events. Advisory only: they are reported
+    # alongside the gaps, never as gaps, and they change nothing.
+    reviewer_flags: list[dict] = []
+    reviewer_stats: list[dict] = []
+    if log is not None:
+        analysis = analyze_reviewer_patterns(log.entries)
+        reviewer_flags = [f.to_dict() for f in analysis.flags]
+        reviewer_stats = [s.to_dict() for s in analysis.stats]
+        audit_mod.record_reviewer_flags(log, analysis.flags)
     report = audit_mod.find_gaps(
         case, events,
         activity_entries=entries if entries else None,
-        broken_chain=broken or None)
+        broken_chain=broken or None,
+        reviewer_flags=reviewer_flags)
     gaps = [{"code": g.code, "message": g.message, "severity": g.severity}
             for g in report.gaps]
     if corrupt:
@@ -564,6 +595,8 @@ def read_audit_trail(request_id: str,
                              for e in entries],
         "gaps": gaps,
         "clean": not gaps,
+        "reviewer_flags": reviewer_flags,
+        "reviewer_stats": reviewer_stats,
     }
     record_tool_result("read_audit_trail", result)
     _log("audit_agent", "audit_checked", request_id, gaps=len(report.gaps))

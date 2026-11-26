@@ -145,11 +145,18 @@ class AgentActivityLog:
         os.replace(tmp, anchor)
 
     def record(self, agent: str, action: str, request_id: str | None = None,
-               details: dict | None = None) -> ActivityEntry:
+               details: dict | None = None,
+               timestamp: str | None = None) -> ActivityEntry:
+        """Append one entry. ``timestamp`` defaults to now (UTC); an
+        explicit ISO timestamp may be passed when recording an event
+        whose time is known from elsewhere (e.g. replaying a recorded
+        history into a fresh log) — the chain signs whatever timestamp
+        the entry carries, so a supplied one is as tamper-evident as
+        a generated one."""
         prev = self._entries[-1].hash if self._entries else "GENESIS"
         payload = {
             "seq": len(self._entries) + 1,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
             "agent": agent, "action": action, "request_id": request_id,
             "details": details or {},
         }

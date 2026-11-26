@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-prior-auth"
-version = "0.1.0"
+version = "0.2.0"
 description = "A multi-agent team (Google ADK + LiteLLM) over the prior-auth-api: intake turns messy faxes into clean submissions, coverage checks the date of service, a review assistant recommends for the human reviewer, a member explainer tells the patient in plain language, and an audit agent watches the paper trail. Agents recommend; humans decide."
 readme = "README.md"
 requires-python = ">=3.10"
