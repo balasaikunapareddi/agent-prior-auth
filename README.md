@@ -39,7 +39,7 @@ Thresholds are configurable in the repo's usual style (module constants overrida
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
-# Tests: 112, no Docker, no API key, no network
+# Tests: 116, no Docker, no API key, no network
 .venv/bin/python -m pytest -q
 
 # Demo: starts its own prior-auth-api server on a temporary database,
@@ -98,7 +98,7 @@ The demo needs the `prior-auth-api` repo next to this one (`~/workspace/prior-au
 
 ## Honest limits
 
-- **The live test is still owed.** The Gemini free-tier daily quota (500 requests/day) was exhausted on the evening of 2026-11-24 — the live run fails at the first model call with `429 ... Generate content requests per day limit exceeded on Free Tier` (retry after ~3.6h). The demo and all 112 tests pass; the live run needs a quota reset. Nothing here was faked to cover that. (v0.2.0 note: the live test's scripted human confirmation lands seconds after the recommendation, so the reviewer-pattern check correctly raises an advisory FAST_DECISION flag on that run; the live test now asserts the flags are advisory-only instead of asserting none exist.)
+- **The live test is still owed.** The Gemini free-tier daily quota (500 requests/day) was exhausted on the evening of 2026-11-24 — the live run fails at the first model call with `429 ... Generate content requests per day limit exceeded on Free Tier` (retry after ~3.6h). The demo and all 116 tests pass; the live run needs a quota reset. Nothing here was faked to cover that. (v0.2.0 note: the live test's scripted human confirmation lands seconds after the recommendation, so the reviewer-pattern check correctly raises an advisory FAST_DECISION flag on that run; the live test now asserts the flags are advisory-only instead of asserting none exist.)
 - **The review policy is a small scripted table**, not a real medical-necessity engine. It covers the seeded cases (lumbar MRI after failed conservative care, sleep studies after a home test, physical therapy); anything else comes back `needs_human_review`, which is the safe default but means a human does that work. Two of its rules approve/deny on a keyword match in the free-text clinical note ("failed physical therapy", "home test negative") — a fax note is untrusted text, so anyone who can write the fax can write those words. Those recommendations are marked `confidence="lower"` and the summary tells the human to verify them against the chart before deciding; they are not chart evidence.
 - **The activity log's HMAC key is a development default unless `ACTIVITY_LOG_HMAC_KEY` is set.** With the default, the chain detects accidental edits, not a deliberate attacker who can read the source. The key must also stay the same across runs, or a file-backed log written under one key will not verify under another. Tail-deletion detection needs the `<log>.head` anchor file — in-memory logs have none.
 - **The fake client is aligned with the real API on the rules the agents rely on** (claim/decide/reassign role checks, 403 for a treating reviewer on claim, member-view identity, decide covering every procedure with no denial reason on approvals), but it is still a fake: no persistence, no idempotency keys, no real auth. One divergence is documented, not guessed, in `client.py`: when the patient is unknown the fake reports only `PATIENT_NOT_AVAILABLE` and does not also run the coverage check.
@@ -134,7 +134,7 @@ agent-prior-auth/
 │   └── render_diagram.py  # regenerates docs/architecture.png
 ├── examples/messy-fax.txt  # the demo fax, injections included
 ├── docs/architecture.png
-└── tests/              # pytest, 112 tests, fake client, no key needed
+└── tests/              # pytest, 116 tests, fake client, no key needed
 ```
 
 ## License

@@ -21,7 +21,10 @@ Two patterns are flagged, per reviewer:
 
 * ``FAST_DECISION`` — a decision that lands implausibly fast after
   the recommendation for the same request (default: under 60
-  seconds). One flag per such decision.
+  seconds). One flag per (reviewer, request): a re-decision of the
+  same request (an appeal outcome, a corrected entry) does not
+  re-flag it, though each decision event still counts in the
+  agreement statistics below.
 * ``HIGH_AGREEMENT_RATE`` — the reviewer's decisions agree with the
   recommendation at or above a threshold rate (default: 95%) over a
   meaningful sample (default: at least 5 paired procedure decisions).
@@ -60,7 +63,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 def _env_float(name: str, default: float) -> float:
@@ -174,14 +177,25 @@ def _field(entry, name: str):
 
 
 def _parse_timestamp(value) -> datetime | None:
+    parsed: datetime | None = None
     if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str) or not value:
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed is None:
         return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+    # The activity log's convention is UTC (activity.record writes
+    # timezone-aware UTC timestamps). A naive timestamp — possible via
+    # record()'s explicit-timestamp parameter or a hand-built entry —
+    # is read as UTC. Without this, mixing one naive timestamp with
+    # the log's aware ones makes the latency subtraction raise
+    # TypeError and poisons every later audit of the log.
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def analyze_reviewer_patterns(
@@ -198,7 +212,16 @@ def analyze_reviewer_patterns(
     thresholds = thresholds or ReviewerPatternThresholds()
     recommendations: dict[str, tuple[datetime | None, dict[str, str]]] = {}
     stats: dict[str, ReviewerStats] = {}
+    # Requests that actually contributed to a reviewer's paired
+    # sample (at least one procedure with an approve/deny
+    # recommendation and a decision). Only these may appear on an
+    # agreement flag: a decision with no recommendation behind it
+    # contributed nothing to the sample, and naming it on the flag
+    # would overstate the evidence — and would churn the flag's
+    # request_id (its dedupe key in audit.record_reviewer_flags)
+    # without the sample changing.
     request_ids_by_reviewer: dict[str, list[str]] = {}
+    fast_flagged: set[tuple[str, str]] = set()
     flags: list[ReviewerFlag] = []
 
     for entry in entries:
@@ -219,8 +242,6 @@ def analyze_reviewer_patterns(
                         or details.get("reviewer") or "unknown")
             reviewer_stats = stats.setdefault(reviewer, ReviewerStats(reviewer))
             request_ids_by_reviewer.setdefault(reviewer, [])
-            if request_id not in request_ids_by_reviewer[reviewer]:
-                request_ids_by_reviewer[reviewer].append(request_id)
             rec_time, recs = recommendations.get(request_id, (None, {}))
             decision_time = _parse_timestamp(_field(entry, "timestamp"))
             if request_id in recommendations:
@@ -232,7 +253,9 @@ def analyze_reviewer_patterns(
                     if (reviewer_stats.min_latency_seconds is None
                             or latency < reviewer_stats.min_latency_seconds):
                         reviewer_stats.min_latency_seconds = latency
-                    if latency < thresholds.fast_decision_seconds:
+                    if (latency < thresholds.fast_decision_seconds
+                            and (reviewer, request_id) not in fast_flagged):
+                        fast_flagged.add((reviewer, request_id))
                         reviewer_stats.fast_decisions += 1
                         flags.append(ReviewerFlag(
                             code="FAST_DECISION",
@@ -249,15 +272,19 @@ def analyze_reviewer_patterns(
                             request_id=request_id,
                             request_ids=[request_id],
                             latency_seconds=latency))
+            contributed = 0
             for decision in details.get("decisions") or []:
                 pid = decision.get("procedure_id")
                 expected = _RECOMMENDATION_TO_DECISION.get(
                     recs.get(pid) or "")
                 if expected is None:
                     continue
+                contributed += 1
                 reviewer_stats.paired_decisions += 1
                 if (decision.get("decision") or "").lower() == expected:
                     reviewer_stats.agreements += 1
+            if contributed and request_id not in request_ids_by_reviewer[reviewer]:
+                request_ids_by_reviewer[reviewer].append(request_id)
 
     for reviewer in sorted(stats):
         reviewer_stats = stats[reviewer]

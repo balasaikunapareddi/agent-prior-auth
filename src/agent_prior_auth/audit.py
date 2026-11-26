@@ -137,11 +137,13 @@ def record_reviewer_flags(log: AgentActivityLog,
     first-class ``reviewer_pattern_flagged`` events, and return the
     flag dicts that were newly written.
 
-    Idempotent per flag identity: a fast-decision flag is keyed by
-    (code, reviewer, request), an agreement flag by (code, reviewer,
-    sample size), so re-running the audit over the same history does
-    not pile duplicate flag events into the log — but a growing
-    sample produces a fresh agreement flag. Writing a flag changes
+    Idempotent per flag identity: a flag's key is (code, reviewer,
+    request, sample size) — the sample size is 0 for fast-decision
+    flags and the real sample for agreement flags, whose request is
+    the last request that contributed to the sample. Re-running the
+    audit over the same history therefore does not pile duplicate
+    flag events into the log — but a growing sample produces a fresh
+    agreement flag. Writing a flag changes
     nothing else: flags are advisory, and this function has no code
     path that touches any decision.
     """

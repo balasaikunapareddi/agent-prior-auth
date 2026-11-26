@@ -125,6 +125,83 @@ def test_needs_human_review_recommendations_do_not_count_for_agreement():
     assert analysis.flags == []
 
 
+# ------------------------------------------- edge cases (review fixes)
+
+def test_mixed_naive_and_aware_timestamps_do_not_crash():
+    # Review fix: one naive timestamp (possible via record()'s
+    # explicit-timestamp parameter) mixed with the log's aware UTC
+    # timestamps used to raise TypeError in the latency subtraction,
+    # poisoning every later audit. Naive is read as UTC.
+    entries = _pair("reviewer-1", "req-a", latency_s=5)
+    entries[1]["timestamp"] = entries[1]["timestamp"].replace("+00:00", "")
+    analysis = rp.analyze_reviewer_patterns(entries)
+    fast = [f for f in analysis.flags if f.code == "FAST_DECISION"]
+    assert len(fast) == 1
+    assert fast[0].latency_seconds == 5
+
+
+def test_agreement_flag_names_only_requests_that_fed_the_sample():
+    # Review fix: a decision with NO recommendation behind it used to
+    # land in the agreement flag's request_ids (and could become its
+    # request_id) even though it contributed nothing to the sample.
+    entries = _history("reviewer-1", 5, latency_s=900)
+    entries.append(_entry(
+        "decision_recorded", "req-orphan",
+        BASE + timedelta(hours=9), {
+            "decided_by": "reviewer-1",
+            "decisions": [{"procedure_id": "proc-x",
+                           "decision": "approved"}]},
+        agent="human_reviewer"))
+    analysis = rp.analyze_reviewer_patterns(entries)
+    flag = next(f for f in analysis.flags
+                if f.code == "HIGH_AGREEMENT_RATE")
+    assert flag.sample_size == 5
+    assert "req-orphan" not in flag.request_ids
+    assert flag.request_id != "req-orphan"
+    assert flag.request_id in flag.request_ids
+
+
+def test_redecision_of_same_request_flags_fast_only_once():
+    # Review fix: a second decision on the same request (appeal
+    # outcome, corrected entry) used to emit a duplicate FAST flag.
+    entries = _pair("reviewer-1", "req-a", latency_s=5)
+    entries.append(_entry(
+        "decision_recorded", "req-a", BASE + timedelta(seconds=8), {
+            "decided_by": "reviewer-1",
+            "decisions": [{"procedure_id": "proc-req-a",
+                           "decision": "approved"}]},
+        agent="human_reviewer"))
+    analysis = rp.analyze_reviewer_patterns(entries)
+    fast = [f for f in analysis.flags if f.code == "FAST_DECISION"]
+    assert len(fast) == 1
+    assert analysis.stats[0].fast_decisions == 1
+    # Both decision events still count in the agreement statistics.
+    assert analysis.stats[0].paired_decisions == 2
+
+
+def test_unpaired_decision_does_not_break_flag_idempotency():
+    # Review fix: after an agreement flag was written, an unpaired
+    # decision used to change the flag's request_id (its dedupe key)
+    # without changing the sample, so the next audit wrote a
+    # duplicate agreement flag event for the same sample.
+    log = AgentActivityLog()
+    for e in _history("reviewer-1", 5, latency_s=900):
+        log.record(e["agent"], e["action"], e["request_id"],
+                   e["details"], timestamp=e["timestamp"])
+    first = record_reviewer_flags(
+        log, rp.analyze_reviewer_patterns(log.entries).flags)
+    assert len(first) == 1
+    log.record("human_reviewer", "decision_recorded", "req-orphan",
+               {"decided_by": "reviewer-1",
+                "decisions": [{"procedure_id": "proc-x",
+                               "decision": "approved"}]},
+               timestamp=(BASE + timedelta(hours=9)).isoformat())
+    second = record_reviewer_flags(
+        log, rp.analyze_reviewer_patterns(log.entries).flags)
+    assert second == []
+    assert log.verify_chain() == []
+
+
 # ------------------------------------------------------------ configurability
 
 def test_thresholds_are_configurable():

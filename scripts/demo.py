@@ -196,11 +196,24 @@ def main() -> int:
         # check flags exactly that as an advisory FAST_DECISION.
         # That is the check working, not a failure: the flag is a
         # pattern for a supervisor to review, and the decision stands.
-        flag_codes = [f["code"] for f in result.reviewer_flags]
-        if flag_codes:
+        # result.reviewer_flags covers the WHOLE persistent .runs
+        # log (patterns are computed across a reviewer's history),
+        # so scope this line to the flags this run's own request
+        # raised and report the historical remainder separately —
+        # calling the whole history "flags on this run" would
+        # overstate what this run did on every repeat run.
+        own_codes = [f["code"] for f in result.reviewer_flags
+                     if f.get("request_id") == result.request_id]
+        other_count = len(result.reviewer_flags) - len(own_codes)
+        if own_codes:
             print(f"[INFO] audit: advisory reviewer-pattern flags on this "
-                  f"run: {flag_codes} (scripted instant confirmation; "
+                  f"run: {own_codes} (scripted instant confirmation; "
                   f"advisory only, decision unchanged)")
+        if other_count:
+            print(f"[INFO] audit: {other_count} further advisory "
+                  f"reviewer-pattern flag(s) in the persistent log "
+                  f"from earlier runs (whole-history analysis; "
+                  f"advisory only)")
         print()
         all_ok &= reviewer_pattern_scenario()
         print()
